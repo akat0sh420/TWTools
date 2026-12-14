@@ -1,31 +1,35 @@
 /*!
- * Warehouse Balancer RGB  v1.0.0  (Tribal Wars quickbar script)
+ * Equilibrador de Armazéns RGB  v1.1.0  (script da barra rápida do Tribal Wars, PT-PT)
  *
- * Quickbar line (after you host this file, see the chat for how):
- *   javascript:$.getScript("https://YOUR-HOST/WHBalancerRGB.js");
+ * Linha da barra rápida (depois de alojares este ficheiro):
+ *   javascript:$.getScript("https://O-TEU-HOST/WHBalancerRGB.js");
  *
- *  - Balance: levels resources across your villages. Every transport is sized
- *    to what that village's free merchants can carry.
- *  - Empty:   moves resources out of villages above N points into villages
- *    below M points (defaults 10,000 / 8,000).
- *  - One tap = one transport. Nothing is ever sent automatically.
- *  - Reads the Production overview (desktop and phone/app layouts). If that
- *    page cannot be read it reads each village's market page instead.
- *  - Talks only to your own game world. No external servers.
+ *  - Equilibrar: nivela os recursos pelas tuas aldeias. Cada transporte tem o
+ *    tamanho que os mercadores livres dessa aldeia conseguem levar.
+ *  - Vazar:      passa recursos das aldeias com mais de N pontos para as aldeias
+ *    com menos de M pontos (predefinição 10 000 / 8 000).
+ *  - 1 toque = 1 transporte. O transporte enviado sai da lista, por isso podes
+ *    tocar sempre no mesmo sítio para enviar o seguinte.
+ *  - Opcional (nas Definições): "Enviar tudo" envia todos os transportes de
+ *    seguida com um só toque. Vem DESLIGADO: os scripts só devem fazer 1 ação
+ *    por clique e isto pode ser visto como automatização. Por tua conta e risco.
+ *  - Lê a visão geral da Produção (computador e telemóvel/app). Se essa página
+ *    não puder ser lida, lê a página de mercado de cada aldeia.
+ *  - Só comunica com o teu próprio mundo de jogo. Sem servidores externos.
  */
 (function () {
   'use strict';
 
   if (typeof game_data === 'undefined' || !document.body) {
-    try { alert('Open a Tribal Wars village page first, then run the script.'); } catch (e) { /* ignore */ }
+    try { alert('Abre primeiro a p\u00e1gina de uma aldeia e depois executa o script.'); } catch (e) { /* ignore */ }
     return;
   }
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var ROOT_ID = 'rgbwh-root';
   var STYLE_ID = 'rgbwh-style';
   var KEYS = ['wood', 'stone', 'iron'];
-  var LABEL = { wood: 'Wood', stone: 'Clay', iron: 'Iron' };
+  var LABEL = { wood: 'Madeira', stone: 'Argila', iron: 'Ferro' };
   var TEST = window.__RGBWH_TEST__ || null;
 
   /* close an older copy that is still open */
@@ -54,15 +58,16 @@
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function fmt(n) {
     n = Math.round(n);
-    try { return n.toLocaleString(); } catch (e) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+    try { return n.toLocaleString('pt-PT'); } catch (e) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0'); }
   }
   function short(n) {
     n = Math.round(n);
-    if (n >= 1e6) { return (n / 1e6).toFixed(2) + 'M'; }
+    if (n >= 1e6) { return (n / 1e6).toFixed(2).replace('.', ',') + 'M'; }
     if (n >= 1e4) { return Math.round(n / 1e3) + 'k'; }
-    if (n >= 1e3) { return (n / 1e3).toFixed(1) + 'k'; }
+    if (n >= 1e3) { return (n / 1e3).toFixed(1).replace('.', ',') + 'k'; }
     return String(n);
   }
+  function plural(n, one, many) { return n === 1 ? one : many; }
   function idFromHref(h) { var m = /[?&]id=(\d+)/.exec(h || ''); return m ? +m[1] : 0; }
 
   /* ====================================================================== */
@@ -81,6 +86,7 @@
     keep: 0,              /* Empty: leave this much of each resource behind */
     countIncoming: true,
     anim: true,
+    sendAll: false,       /* show the "Enviar tudo" button (several transports per tap) */
     excluded: []
   };
   var LIMITS = {
@@ -441,8 +447,9 @@
       amt[big] -= cut; rem -= cut;
     }
   }
+  var TID = 0; /* transport ids are unique for the whole session */
   function finalize(plan, vs, pairs, o) {
-    var C = o.capacity, id = 0;
+    var C = o.capacity;
     Object.keys(pairs).forEach(function (key) {
       var p = pairs[key];
       if (p.total <= 0) { return; }
@@ -451,7 +458,7 @@
       if (total <= 0 || total < o.minSend) { return; }
       var from = vs[p.i], to = vs[p.j];
       plan.transfers.push({
-        id: 't' + (++id), from: from, to: to,
+        id: 't' + (++TID), from: from, to: to,
         amt: { wood: p.amt[0], stone: p.amt[1], iron: p.amt[2] },
         total: total, merchants: Math.ceil(total / C), dist: dist(from, to), status: 'ready', msg: ''
       });
@@ -569,7 +576,8 @@
   var state = {
     villages: [], plan: null, loading: false, status: null, errorHtml: '',
     via: '', layout: '', pointsStatus: '', own: null, sendingId: null, lastSend: 0,
-    closed: false, settingsOpen: false, incomingNote: '', sent: 0, sample: null
+    closed: false, settingsOpen: false, incomingNote: '', sent: 0, sample: null,
+    queue: [], pumpWait: null, run: null, lastTap: 0, confirmAll: 0, confirmAt: 0, confirmTimer: null
   };
   function isExcluded(id) { return S.excluded.indexOf(id) >= 0; }
   function activeVillages() {
@@ -616,7 +624,7 @@
     for (var k = 0; k < list.length; k++) {
       if (state.closed) { throw new Error('closed'); }
       var v = list[k];
-      setStatus('busy', 'Reading village ' + (k + 1) + ' of ' + list.length + '\u2026', Math.round(k / list.length * 100));
+      setStatus('busy', 'A ler a aldeia ' + (k + 1) + ' de ' + list.length + '\u2026', Math.round(k / list.length * 100));
       var html = await fetchText(gameUrl('market', { mode: 'send' }, v.id));
       var doc = parseHtml(html), d = readMarketDoc(doc, html);
       if (!d.res && !d.cap && botSuspected(doc, html)) { throw botError(); }
@@ -633,7 +641,7 @@
     if (state.loading) { return; }
     state.loading = true; state.errorHtml = ''; state.plan = null;
     renderAll();
-    setStatus('busy', 'Reading your villages\u2026');
+    setStatus('busy', 'A ler as tuas aldeias\u2026');
     var villages = [], via = '', layout = '', notes = [];
     try {
       if (!premiumOff()) {
@@ -643,24 +651,24 @@
           log('Overview: ' + pr.rows + ' village rows, parsed ' + pr.villages.length + ' (' + pr.layout + ', matched by ' + pr.how + ')');
           if (pr.villages.length) { villages = pr.villages; layout = pr.layout; via = 'Production overview'; }
           else if (botSuspected(doc, html)) { throw botError(); }
-          else { notes.push('The Production overview had no readable rows.'); }
+          else { notes.push('A vis\u00e3o geral da Produ\u00e7\u00e3o n\u00e3o tinha linhas leg\u00edveis.'); }
         } catch (e) {
           if (e.bot) { throw e; }
           log('Overview failed: ' + e.message);
-          notes.push('Production overview: ' + e.message);
+          notes.push('Vis\u00e3o geral da Produ\u00e7\u00e3o: ' + e.message);
         }
       } else {
-        notes.push('Premium Account not active, using each village\u2019s market page.');
+        notes.push('Conta Premium inativa: a usar a p\u00e1gina de mercado de cada aldeia.');
       }
 
       if (!villages.length) {
-        setStatus('busy', 'Finding your villages\u2026');
+        setStatus('busy', 'A procurar as tuas aldeias\u2026');
         var own = await loadOwnVillages();
         villages = own.list.map(toVillage);
         via = 'Market pages (' + (own.via || 'no village list') + ')';
         layout = layout || 'n/a';
       }
-      if (!villages.length) { throw new Error('No villages found. ' + notes.join(' ')); }
+      if (!villages.length) { throw new Error('N\u00e3o foram encontradas aldeias. ' + notes.join(' ')); }
 
       var broken = villages.filter(function (v) { return issuesOf(v).length > 0; });
       if (broken.length) {
@@ -673,7 +681,7 @@
       state.incomingNote = '';
       if (S.countIncoming && !premiumOff()) {
         try {
-          setStatus('busy', 'Checking transports on the way\u2026');
+          setStatus('busy', 'A verificar os transportes a caminho\u2026');
           var ih = await fetchText(gameUrl('overview_villages', { mode: 'trader', type: 'inc', page: -1 }));
           var own2 = {};
           villages.forEach(function (v) { own2[v.id] = true; });
@@ -702,10 +710,10 @@
       state.villages = []; state.plan = null;
       setStatus(null);
       if (e && e.bot) {
-        state.errorHtml = '<b>The game is showing a bot check.</b><p>Solve it in the game first, then tap Try again.</p>';
+        state.errorHtml = '<b>O jogo est\u00e1 a mostrar uma verifica\u00e7\u00e3o anti-bot.</b><p>Resolve-a primeiro no jogo e depois carrega em Tentar novamente.</p>';
       } else {
-        state.errorHtml = '<b>Couldn\u2019t read your villages.</b><p>' + esc((e && e.message) || 'Unknown problem') +
-          '</p><p>Tap Try again. If it keeps failing, copy the debug info and send it to whoever made this script for you.</p>';
+        state.errorHtml = '<b>N\u00e3o foi poss\u00edvel ler as tuas aldeias.</b><p>' + esc((e && e.message) || 'Problema desconhecido') +
+          '</p><p>Carrega em Tentar novamente. Se continuar a falhar, copia a info de depura\u00e7\u00e3o e envia-a a quem te fez este script.</p>';
       }
       renderAll();
     }
@@ -734,33 +742,115 @@
   /* ====================================================================== */
   /* sending (one tap = one transport)                                      */
   /* ====================================================================== */
-  function sendTransfer(t) {
-    if (state.sendingId || t.status === 'sending' || t.status === 'sent') { return; }
-    var now = Date.now();
-    if (now - state.lastSend < 250) { return; }
-    state.sendingId = t.id; t.status = 'sending'; t.msg = '';
-    updateCard(t);
-    var captured = null, origErr = null, done = false, timer = null, poll = null;
+  /* A tapped transport leaves the list straight away, so the next one slides under
+     your finger. Transports reach the game one at a time, in the order they were
+     tapped, with a short pause between them. If the game refuses one, it comes back
+     into the list together with the reason. */
+  var SEND_GAP = 300;   /* at least this many ms between two transports */
+  var TAP_GAP = 250;    /* a second tap this fast is taken for an accidental double tap */
+
+  function visibleTransfers(p) {
+    return p ? p.transfers.filter(function (t) { return t.status === 'ready' || t.status === 'error'; }) : [];
+  }
+  function findTransfer(id) {
+    var found = null;
+    if (state.plan) { state.plan.transfers.forEach(function (x) { if (x.id === id) { found = x; } }); }
+    return found;
+  }
+  function isBusy() { return !!(state.sendingId || state.queue.length || state.pumpWait); }
+  /* book (+1) or give back (-1) what a transport moves, so every screen stays truthful while it is on its way */
+  function applyTransfer(t, sign) {
+    KEYS.forEach(function (k) { t.from.res[k] -= sign * t.amt[k]; t.to.inc[k] += sign * t.amt[k]; });
+    if (sign > 0) { t.from.merch = Math.max(0, t.from.merch - t.merchants); } else { t.from.merch += t.merchants; }
+  }
+  function queueSend(t, inRun) {
+    if (t.status !== 'ready' && t.status !== 'error') { return false; }
+    applyTransfer(t, 1);
+    t.status = 'queued'; t.msg = ''; t.inRun = !!inRun;
+    state.queue.push(t);
+    return true;
+  }
+  function cardBack(t) {
+    if (state.closed) { return; }
+    if (state.plan && state.plan.transfers.indexOf(t) >= 0) { renderPlanArea(); } else { replan(); }
+  }
+  /* hand transports that have not started yet back to the list */
+  function releaseQueue(onlyRun) {
+    var keep = [];
+    state.queue.forEach(function (t) {
+      if (onlyRun && !t.inRun) { keep.push(t); } else { applyTransfer(t, -1); t.status = 'ready'; t.inRun = false; }
+    });
+    state.queue = keep;
+  }
+  function stopRun(all) {
+    if (state.run) { state.run.stopped = true; }
+    releaseQueue(!all);
+  }
+  function startRun() {
+    if (state.run) { return; }
+    var list = visibleTransfers(state.plan);
+    if (!list.length) { return; }
+    state.run = { total: list.length, done: 0, failed: 0, stopped: false };
+    list.forEach(function (t) { queueSend(t, true); });
+    log('Send all: ' + list.length + ' transports');
+    renderPlanArea(); renderTiles(); renderHeadSub();
+    pump();
+  }
+  function endRun() {
+    var r = state.run;
+    if (!r) { return; }
+    state.run = null;
+    var ok = r.done - r.failed, msg;
+    if (r.stopped) {
+      var left = visibleTransfers(state.plan).length;
+      msg = 'Envio interrompido: ' + ok + ' ' + plural(ok, 'enviado', 'enviados') + ', ' + left + ' por enviar.';
+    } else {
+      msg = 'Enviados ' + ok + ' de ' + r.total + (r.failed ? ' (' + r.failed + ' com erro)' : '') + '.';
+    }
+    log('Send all finished: ' + msg);
+    toast(msg, r.stopped || r.failed > 0);
+    renderPlanArea(); renderTiles(); renderHeadSub();
+  }
+  function pump() {
+    if (state.closed || state.sendingId || state.pumpWait) { return; }
+    if (!state.queue.length) { endRun(); return; }
+    var wait = SEND_GAP - (Date.now() - state.lastSend);
+    if (wait > 0) { state.pumpWait = setTimeout(function () { state.pumpWait = null; pump(); }, wait); return; }
+    var t = state.queue.shift();
+    postTransfer(t, function (ok, fatal) {
+      if (t.inRun && state.run) { state.run.done++; if (!ok) { state.run.failed++; } }
+      if (fatal) { stopRun(true); renderPlanArea(); renderTiles(); renderHeadSub(); }
+      else if (!state.queue.length && !visibleTransfers(state.plan).length) { renderPlanArea(); }
+      else { renderSummary(); }
+      pump();
+    });
+  }
+  function postTransfer(t, done) {
+    state.sendingId = t.id; t.status = 'sending';
+    var captured = null, origErr = null, finished = false, timer = null, poll = null;
     function restore() {
       if (origErr) { try { UI.ErrorMessage = origErr; } catch (e) { /* ignore */ } origErr = null; }
     }
-    function finish(ok, msg) {
-      if (done) { return; }
-      done = true; clearTimeout(timer); clearInterval(poll); restore();
+    function finish(ok, msg, timedOut) {
+      if (finished) { return; }
+      finished = true; clearTimeout(timer); clearInterval(poll); restore();
       state.sendingId = null; state.lastSend = Date.now();
       if (ok) {
-        t.status = 'sent'; t.msg = '';
-        KEYS.forEach(function (k) { t.from.res[k] -= t.amt[k]; t.to.inc[k] += t.amt[k]; });
-        t.from.merch = Math.max(0, t.from.merch - t.merchants);
-        state.sent++;
-        toast(clean(msg) || 'Resources sent', false);
-        try { if (typeof UI !== 'undefined' && UI.SuccessMessage) { UI.SuccessMessage(msg || 'Resources sent'); } } catch (e) { /* ignore */ }
+        t.status = 'sent'; t.msg = ''; state.sent++;
+        if (!t.inRun) {
+          toast(clean(msg) || 'Recursos enviados', false);
+          try { if (typeof UI !== 'undefined' && UI.SuccessMessage) { UI.SuccessMessage(msg || 'Recursos enviados'); } } catch (e) { /* ignore */ }
+        }
       } else {
-        t.status = 'error'; t.msg = clean(msg) || 'The game did not confirm the transport.';
+        applyTransfer(t, -1);
+        t.status = 'error'; t.msg = clean(msg) || 'O jogo n\u00e3o confirmou o transporte.';
         toast(t.msg, true);
       }
       log('Send ' + t.from.id + ' -> ' + t.to.id + ' ' + (ok ? 'ok' : 'failed: ' + t.msg));
-      updateCard(t); renderTiles(); renderHeadSub();
+      renderTiles(); renderHeadSub();
+      if (!ok) { cardBack(t); }
+      /* no answer at all, or a bot check on screen: do not push the rest of the queue into the same wall */
+      done(ok, !ok && (!!timedOut || !!document.querySelector('#bot_check, .bot-protection-row')));
     }
     try {
       if (typeof UI !== 'undefined' && typeof UI.ErrorMessage === 'function') {
@@ -770,7 +860,7 @@
     } catch (e) { origErr = null; }
     poll = setInterval(function () { if (captured) { finish(false, captured); } }, 120);
     timer = setTimeout(function () {
-      finish(false, captured || 'No confirmation from the game. Check the market before trying again.');
+      finish(false, captured || 'Sem confirma\u00e7\u00e3o do jogo. Verifica o mercado antes de tentares outra vez.', true);
     }, 10000);
     try {
       TribalWars.post('market', { ajaxaction: 'map_send', village: t.from.id },
@@ -804,7 +894,10 @@
     '#rgbwh-root .rw-tab.on{color:var(--tx);border:1px solid transparent;background:linear-gradient(var(--p3),var(--p3)) padding-box,linear-gradient(90deg,var(--r),var(--g),var(--b)) border-box}' +
     '#rgbwh-root .rw-body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 14px 22px;padding-bottom:calc(22px + env(safe-area-inset-bottom,0px))}' +
     '#rgbwh-root .c-wood{--c:var(--g)}#rgbwh-root .c-stone{--c:var(--r)}#rgbwh-root .c-iron{--c:var(--b)}' +
-    '#rgbwh-root .rw-dot{display:inline-block;flex:none;width:9px;height:9px;border-radius:50%;background:var(--c);box-shadow:0 0 9px var(--c)}' +
+    '#rgbwh-root .rw-ic{display:inline-block;flex:none;vertical-align:middle;' +
+      '-webkit-filter:drop-shadow(1px 0 0 var(--c)) drop-shadow(-1px 0 0 var(--c)) drop-shadow(0 1px 0 var(--c)) drop-shadow(0 -1px 0 var(--c)) drop-shadow(0 0 3px var(--c));' +
+      'filter:drop-shadow(1px 0 0 var(--c)) drop-shadow(-1px 0 0 var(--c)) drop-shadow(0 1px 0 var(--c)) drop-shadow(0 -1px 0 var(--c)) drop-shadow(0 0 3px var(--c))}' +
+    '#rgbwh-root img.rw-ic{width:18px;height:18px;object-fit:contain}' +
     '#rgbwh-root .rw-tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:6px 0 10px}' +
     '#rgbwh-root .rw-tile{position:relative;min-width:0;padding:10px 10px 13px;border-radius:14px;background:var(--p2);border:1px solid var(--ln);overflow:hidden}' +
     '#rgbwh-root .rw-tile .l{display:flex;align-items:center;gap:6px;color:var(--mu);font-size:12px}' +
@@ -857,27 +950,71 @@
     '#rgbwh-root .rw-go{flex:none;min-width:116px;min-height:46px;padding:0 22px;border-radius:12px;border:2px solid transparent;color:#fff;font-weight:800;background:linear-gradient(var(--p3),var(--p3)) padding-box,linear-gradient(90deg,var(--r),var(--g),var(--b)) border-box}' +
     '#rgbwh-root .rw-go:active{transform:scale(.97)}' +
     '#rgbwh-root .rw-go:disabled{opacity:.6;cursor:default}' +
-    '#rgbwh-root .rw-card.sent{opacity:.6}' +
-    '#rgbwh-root .rw-card.sent .rw-go{background:#0f2a1c;border-color:#1f6b45;color:var(--ok);opacity:1}' +
     '#rgbwh-root .rw-card.err .rw-info{color:var(--er)}' +
     '@media(max-width:560px){#rgbwh-root .rw-foot{flex-direction:column;align-items:stretch}#rgbwh-root .rw-go{width:100%}}' +
+    '@media(max-width:560px){#rgbwh-root .rw-sumline{min-height:41px}}' +
     '#rgbwh-root .rw-v{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:6px 12px;align-items:center;padding:11px 12px;border-radius:14px;background:var(--p2);border:1px solid var(--ln)}' +
     '#rgbwh-root .rw-v.off{opacity:.5}' +
     '#rgbwh-root .rw-v .bars{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px}' +
-    '#rgbwh-root .rw-bar{position:relative;height:22px;border-radius:7px;background:var(--bg);border:1px solid var(--ln);overflow:hidden}' +
+    '#rgbwh-root .rw-bar{position:relative;height:26px;border-radius:7px;background:var(--bg);border:1px solid var(--ln);overflow:hidden}' +
     '#rgbwh-root .rw-bar i{position:absolute;left:0;top:0;bottom:0;background:var(--c);opacity:.35}' +
-    '#rgbwh-root .rw-bar em{position:absolute;left:7px;right:4px;top:0;line-height:20px;font-style:normal;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+    '#rgbwh-root .rw-bar em{position:absolute;left:5px;right:4px;top:0;bottom:0;display:flex;align-items:center;gap:5px;font-style:normal;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}' +
+    '#rgbwh-root .rw-bar em span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis}' +
     '#rgbwh-root .rw-vm{color:var(--mu);font-size:12px;text-align:right;white-space:nowrap}' +
     '#rgbwh-root .rw-dbg{margin-top:16px;color:var(--mu);font-size:12.5px}' +
     '#rgbwh-root .rw-dbg summary{cursor:pointer;min-height:40px;display:flex;align-items:center}' +
     '#rgbwh-root .rw-dbg textarea{width:100%;height:170px;padding:10px;border-radius:10px;border:1px solid var(--ln);background:var(--bg);color:var(--tx);font:12px/1.4 ui-monospace,Menlo,Consolas,monospace}' +
-    '#rgbwh-root .rw-toast{position:absolute;left:12px;right:12px;bottom:calc(14px + env(safe-area-inset-bottom,0px));display:none;padding:12px 14px;border-radius:12px;background:#0b0d14;border:1px solid var(--g);box-shadow:0 10px 40px rgba(0,0,0,.7);text-align:center;font-weight:600;z-index:3}' +
+    '#rgbwh-root .rw-toast{position:absolute;left:12px;right:12px;bottom:calc(14px + env(safe-area-inset-bottom,0px));display:none;padding:12px 14px;border-radius:12px;background:#0b0d14;border:1px solid var(--g);box-shadow:0 10px 40px rgba(0,0,0,.7);text-align:center;font-weight:600;z-index:3;pointer-events:none}' +
     '#rgbwh-root .rw-toast.er{border-color:var(--er)}' +
+    '#rgbwh-root .rw-all{display:block;width:100%;min-height:48px;margin:0 0 12px;padding:0 16px;border-radius:12px;border:2px solid transparent;color:#fff;font-weight:800;background:linear-gradient(var(--p3),var(--p3)) padding-box,linear-gradient(90deg,var(--r),var(--g),var(--b)) border-box}' +
+    '#rgbwh-root .rw-all:active{transform:scale(.98)}' +
+    '#rgbwh-root .rw-all.ask{background:linear-gradient(#3b1a24,#3b1a24) padding-box,linear-gradient(90deg,var(--r),var(--g),var(--b)) border-box}' +
+    '#rgbwh-root .rw-run{margin:0 0 12px}' +
+    '#rgbwh-root .rw-run .rw-btn{margin-left:auto;min-height:38px}' +
+    '#rgbwh-root .rw-warn{grid-column:1/-1;margin:-4px 0 0;color:var(--mu);font-size:12px}' +
     '#rgbwh-root.still *{animation:none!important}' +
     '@media(prefers-reduced-motion:reduce){#rgbwh-root *{animation:none!important}}';
 
   var ICON_REFRESH = '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>';
   var ICON_CLOSE = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+  /* ---- resource icons: the game's own icons, outlined in the resource's RGB colour ---- */
+  var ICON_FILE = { wood: 'holz.png', stone: 'lehm.png', iron: 'eisen.png' };
+  /* last-resort drawings, used only if neither the game's icon classes nor its image files can be found */
+  var ICON_SVG = {
+    wood: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18"><rect x="2" y="5" width="11" height="8" rx="2" fill="#8a5a2b"/><ellipse cx="13" cy="9" rx="3" ry="4" fill="#d9a05b" stroke="#6b4220" stroke-width="1"/><ellipse cx="13" cy="9" rx="1.2" ry="1.9" fill="none" stroke="#6b4220" stroke-width=".8"/></svg>',
+    stone: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18"><rect x="1.5" y="3" width="9" height="5" rx="1" fill="#c0603f"/><rect x="11.5" y="3" width="5" height="5" rx="1" fill="#d27a58"/><rect x="1.5" y="9.5" width="5" height="5" rx="1" fill="#d27a58"/><rect x="7.5" y="9.5" width="9" height="5" rx="1" fill="#a94f33"/></svg>',
+    iron: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18"><path d="M3 14l2-7h8l2 7z" fill="#9fb0c4" stroke="#5d6b7d" stroke-width="1" stroke-linejoin="round"/><path d="M5.2 7h7.6l-.8 2H6z" fill="#d6e0ec"/></svg>'
+  };
+  function svgUri(x) { return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(x); }
+  function detectIcons() {
+    try {
+      var bases = ['icon header', 'icon mheader'];
+      for (var b = 0; b < bases.length; b++) {
+        var ok = true;
+        for (var i = 0; i < KEYS.length && ok; i++) {
+          var p = document.createElement('span');
+          p.className = bases[b] + ' ' + KEYS[i];
+          p.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden';
+          document.body.appendChild(p);
+          var bg = window.getComputedStyle(p).backgroundImage;
+          ok = !!bg && bg !== 'none' && p.offsetWidth > 0 && p.offsetHeight > 0;
+          document.body.removeChild(p);
+        }
+        if (ok) { return { mode: 'class', cls: bases[b] }; }
+      }
+      if (typeof image_base === 'string' && image_base) {
+        return { mode: 'img', base: image_base.charAt(image_base.length - 1) === '/' ? image_base : image_base + '/' };
+      }
+    } catch (e) { /* fall through to the drawings */ }
+    return { mode: 'svg' };
+  }
+  var ICON = detectIcons();
+  function iconHTML(k) {
+    if (ICON.mode === 'class') { return '<span class="rw-ic c-' + k + ' ' + ICON.cls + ' ' + k + '" title="' + LABEL[k] + '"></span>'; }
+    var src = ICON.mode === 'img' ? ICON.base + ICON_FILE[k] : svgUri(ICON_SVG[k]);
+    return '<img class="rw-ic c-' + k + '" src="' + esc(src) + '" data-ic="' + k + '" title="' + LABEL[k] + '" alt="" draggable="false">';
+  }
 
   var styleEl = document.createElement('style');
   styleEl.id = STYLE_ID;
@@ -888,18 +1025,25 @@
   root.id = ROOT_ID;
   if (!S.anim) { root.className = 'still'; }
   root.innerHTML =
-    '<div class="rw-panel" role="dialog" aria-label="Warehouse balancer">' +
+    '<div class="rw-panel" role="dialog" aria-label="Equilibrador de armaz\u00e9ns">' +
       '<div class="rw-rgb"></div>' +
-      '<div class="rw-head"><div class="rw-ttl"><b class="rw-title">Warehouse balancer</b><span class="rw-sub" id="rw-sub"></span></div>' +
-        '<button class="rw-ib" data-act="refresh" aria-label="Refresh">' + ICON_REFRESH + '</button>' +
-        '<button class="rw-ib" data-act="close" aria-label="Close">' + ICON_CLOSE + '</button></div>' +
+      '<div class="rw-head"><div class="rw-ttl"><b class="rw-title">Equilibrador de armaz\u00e9ns</b><span class="rw-sub" id="rw-sub"></span></div>' +
+        '<button class="rw-ib" data-act="refresh" aria-label="Atualizar">' + ICON_REFRESH + '</button>' +
+        '<button class="rw-ib" data-act="close" aria-label="Fechar">' + ICON_CLOSE + '</button></div>' +
       '<div class="rw-tabs" id="rw-tabs"></div>' +
       '<div class="rw-body" id="rw-body"><div id="rw-status"></div><div id="rw-tiles"></div><div id="rw-pane"></div>' +
-        '<details class="rw-dbg" id="rw-dbg"><summary>Debug info</summary><textarea id="rw-dbg-text" readonly></textarea>' +
-        '<div class="rw-row"><button class="rw-btn" data-act="copydbg">Copy debug info</button></div></details></div>' +
+        '<details class="rw-dbg" id="rw-dbg"><summary>Info de depura\u00e7\u00e3o</summary><textarea id="rw-dbg-text" readonly></textarea>' +
+        '<div class="rw-row"><button class="rw-btn" data-act="copydbg">Copiar info de depura\u00e7\u00e3o</button></div></details></div>' +
       '<div class="rw-toast" id="rw-toast"></div>' +
     '</div>';
   document.body.appendChild(root);
+  /* if an icon image cannot be loaded, swap in the drawing instead */
+  root.addEventListener('error', function (e) {
+    var im = e.target;
+    if (im && im.tagName === 'IMG' && im.getAttribute('data-ic') && !im.getAttribute('data-fb')) {
+      im.setAttribute('data-fb', '1'); im.src = svgUri(ICON_SVG[im.getAttribute('data-ic')]);
+    }
+  }, true);
   var prevOverflow = document.documentElement.style.overflow;
   document.documentElement.style.overflow = 'hidden';
 
@@ -917,8 +1061,8 @@
       h = '<div class="rw-note ' + s.kind + '">' + (s.kind === 'busy' ? '<i class="rw-spin"></i>' : '') +
         '<span>' + esc(s.text) + '</span>' + (s.pct != null ? '<div class="rw-prog"><i style="width:' + s.pct + '%"></i></div>' : '') + '</div>';
     } else if (state.errorHtml) {
-      h = '<div class="rw-note er">' + state.errorHtml + '<div class="rw-row"><button class="rw-btn" data-act="refresh">Try again</button>' +
-        '<button class="rw-btn" data-act="copydbg">Copy debug info</button></div></div>';
+      h = '<div class="rw-note er">' + state.errorHtml + '<div class="rw-row"><button class="rw-btn" data-act="refresh">Tentar novamente</button>' +
+        '<button class="rw-btn" data-act="copydbg">Copiar info de depura\u00e7\u00e3o</button></div></div>';
     }
     el.innerHTML = h;
   }
@@ -930,18 +1074,18 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { el.style.display = 'none'; }, bad ? 6000 : 3000);
   }
-  function chip(k, n) { return '<span class="rw-a c-' + k + '"><i class="rw-dot"></i>' + fmt(n) + '</span>'; }
+  function chip(k, n) { return '<span class="rw-a c-' + k + '">' + iconHTML(k) + fmt(n) + '</span>'; }
 
   function renderHeadSub() {
     var el = q('#rw-sub');
     if (!el) { return; }
     var vs = activeVillages();
-    if (!vs.length) { el.textContent = state.loading ? 'Loading\u2026' : 'No villages loaded'; return; }
+    if (!vs.length) { el.textContent = state.loading ? 'A carregar\u2026' : 'Nenhuma aldeia carregada'; return; }
     var m = sum(vs.map(function (v) { return v.merch; }));
-    el.textContent = vs.length + ' villages, ' + fmt(m) + ' merchants free';
+    el.textContent = vs.length + ' ' + plural(vs.length, 'aldeia', 'aldeias') + ', ' + fmt(m) + ' ' + plural(m, 'mercador livre', 'mercadores livres');
   }
   function renderTabs() {
-    var tabs = [['balance', 'Balance'], ['empty', 'Empty'], ['villages', 'Villages']];
+    var tabs = [['balance', 'Equilibrar'], ['empty', 'Vazar'], ['villages', 'Aldeias']];
     q('#rw-tabs').innerHTML = tabs.map(function (t) {
       return '<button class="rw-tab' + (S.tab === t[0] ? ' on' : '') + '" data-act="tab" data-tab="' + t[0] + '">' + t[1] + '</button>';
     }).join('');
@@ -957,14 +1101,14 @@
       var tot = sum(vs.map(function (v) { return v.res[k]; }));
       var inc = sum(vs.map(function (v) { return v.inc[k]; }));
       var pct = capSum ? Math.min(100, tot / capSum * 100) : 0;
-      h += '<div class="rw-tile c-' + k + '"><div class="l"><i class="rw-dot"></i>' + LABEL[k] + '</div>' +
-        '<div class="n">' + fmt(tot) + '</div><div class="s">avg ' + short(tot / n) + (inc ? ', +' + short(inc) + ' on the way' : '') + '</div>' +
+      h += '<div class="rw-tile c-' + k + '"><div class="l">' + iconHTML(k) + LABEL[k] + '</div>' +
+        '<div class="n">' + fmt(tot) + '</div><div class="s">m\u00e9dia ' + short(tot / n) + (inc ? ', +' + short(inc) + ' a caminho' : '') + '</div>' +
         '<i class="bar" style="width:' + pct.toFixed(1) + '%"></i></div>';
     });
     h += '</div>';
     var m = sum(vs.map(function (v) { return v.merch; }));
-    h += '<div class="rw-meta"><span><b>' + n + '</b> villages</span><span><b>' + fmt(m) + '</b> merchants free</span>' +
-      '<span>carry <b>' + fmt(m * S.capacity) + '</b></span></div>';
+    h += '<div class="rw-meta rw-sumline"><span><b>' + n + '</b> ' + plural(n, 'aldeia', 'aldeias') + '</span><span><b>' + fmt(m) + '</b> ' + plural(m, 'mercador livre', 'mercadores livres') + '</span>' +
+      '<span>podem transportar <b>' + fmt(m * S.capacity) + '</b></span></div>';
     el.innerHTML = h;
   }
   function numField(key, label) {
@@ -979,60 +1123,88 @@
     return '<div class="rw-tg"><span>' + label + '</span><label class="rw-sw"><input type="checkbox" data-bool="' + key + '"' + (S[key] ? ' checked' : '') + '><span></span></label></div>';
   }
   function settingsHTML() {
-    var h = '<details class="rw-set" id="rw-set"' + (state.settingsOpen ? ' open' : '') + '><summary>' + (S.tab === 'empty' ? 'Empty settings' : 'Balance settings') + '</summary><div class="in">';
+    var h = '<details class="rw-set" id="rw-set"' + (state.settingsOpen ? ' open' : '') + '><summary>' + (S.tab === 'empty' ? 'Defini\u00e7\u00f5es de Vazar' : 'Defini\u00e7\u00f5es de Equilibrar') + '</summary><div class="in">';
     if (S.tab === 'empty') {
-      h += numField('srcPoints', 'Empty villages above (points)') + numField('tgtPoints', 'Fill villages below (points)') +
-        numField('keep', 'Keep in each emptied village') + numField('fillMax', 'Fill warehouses up to (%)') +
-        segField('matchBy', ['amount', 'Most free space first'], ['distance', 'Nearest first']);
+      h += numField('srcPoints', 'Vazar aldeias acima de (pontos)') + numField('tgtPoints', 'Encher aldeias abaixo de (pontos)') +
+        numField('keep', 'Manter em cada aldeia vazada') + numField('fillMax', 'Encher armaz\u00e9ns at\u00e9 (%)') +
+        segField('matchBy', ['amount', 'Mais espa\u00e7o livre primeiro'], ['distance', 'Mais pr\u00f3ximas primeiro']);
     } else {
-      h += segField('balanceBy', ['equal', 'Equal amount'], ['percent', 'Equal % of storage']) +
-        numField('fillMax', 'Fill warehouses up to (%)') + numField('minSend', 'Smallest transport') +
-        segField('matchBy', ['amount', 'Biggest first'], ['distance', 'Nearest first']);
+      h += segField('balanceBy', ['equal', 'Quantidade igual'], ['percent', '% igual do armaz\u00e9m']) +
+        numField('fillMax', 'Encher armaz\u00e9ns at\u00e9 (%)') + numField('minSend', 'Transporte m\u00ednimo') +
+        segField('matchBy', ['amount', 'Maiores primeiro'], ['distance', 'Mais pr\u00f3ximas primeiro']);
     }
-    if (S.tab === 'empty') { h += numField('minSend', 'Smallest transport'); }
-    h += numField('capacity', 'Resources per merchant') + boolField('countIncoming', 'Count transports already on the way') +
-      boolField('anim', 'RGB animation') +
-      '<div class="rw-tg"><span>Back to defaults</span><button class="rw-btn" data-act="reset">Reset</button></div>';
+    if (S.tab === 'empty') { h += numField('minSend', 'Transporte m\u00ednimo'); }
+    h += numField('capacity', 'Recursos por mercador') + boolField('countIncoming', 'Contar transportes j\u00e1 a caminho') +
+      boolField('anim', 'Anima\u00e7\u00e3o RGB') +
+      boolField('sendAll', 'Ativar \u201cEnviar tudo\u201d') +
+      '<p class="rw-warn">Envia todos os transportes de seguida com um s\u00f3 toque. Os scripts s\u00f3 devem fazer 1 a\u00e7\u00e3o por clique, por isso o jogo pode ver isto como automatiza\u00e7\u00e3o. Usa por tua conta e risco.</p>' +
+      '<div class="rw-tg"><span>Repor valores predefinidos</span><button class="rw-btn" data-act="reset">Repor</button></div>';
     return h + '</div></details>';
   }
   function cardHTML(t) {
     var f = t.from, to = t.to;
     var pts = function (v) { return v.points != null ? ', ' + short(v.points) + ' pts' : ''; };
     var amts = KEYS.filter(function (k) { return t.amt[k] > 0; }).map(function (k) { return chip(k, t.amt[k]); }).join('');
-    var info = t.status === 'error' ? esc(t.msg) : t.merchants + ' merchants, ' + t.dist.toFixed(1) + ' fields';
-    var label = t.status === 'sent' ? 'Sent' : t.status === 'sending' ? 'Sending\u2026' : t.status === 'error' ? 'Retry' : 'Send';
-    return '<div class="rw-card ' + (t.status === 'sent' ? 'sent' : t.status === 'error' ? 'err' : '') + '" data-card="' + t.id + '">' +
+    var info = t.status === 'error' ? esc(t.msg) : t.merchants + ' ' + plural(t.merchants, 'mercador', 'mercadores') + ', ' + t.dist.toFixed(1).replace('.', ',') + ' campos';
+    var label = t.status === 'error' ? 'Repetir' : 'Enviar';
+    return '<div class="rw-card ' + (t.status === 'error' ? 'err' : '') + '" data-card="' + t.id + '">' +
       '<div class="rw-route"><div class="rw-vn"><b>' + esc(f.name) + '</b><small>(' + f.x + '|' + f.y + ')' + pts(f) + '</small></div>' +
       '<span class="rw-arrow">&rarr;</span>' +
       '<div class="rw-vn"><b>' + esc(to.name) + '</b><small>(' + to.x + '|' + to.y + ')' + pts(to) + '</small></div></div>' +
       '<div class="rw-amts">' + amts + '</div>' +
       '<div class="rw-foot"><div class="rw-info">' + info + '</div>' +
-      '<button class="rw-go" data-act="send" data-tid="' + t.id + '"' + (t.status === 'sent' || t.status === 'sending' ? ' disabled' : '') + '>' + label + '</button></div></div>';
+      '<button class="rw-go" data-act="send" data-tid="' + t.id + '">' + label + '</button></div></div>';
   }
-  function updateCard(t) {
+  /* a sent transport leaves the list: the next card slides into its place */
+  function removeCard(t) {
     var el = q('[data-card="' + t.id + '"]');
-    if (!el) { return; }
-    var tmp = document.createElement('div');
-    tmp.innerHTML = cardHTML(t);
-    el.parentNode.replaceChild(tmp.firstChild, el);
+    if (el && el.parentNode) { el.parentNode.removeChild(el); }
+    var list = q('#rw-list');
+    if (list && !list.children.length) { renderPlanArea(); } else { renderSummary(); }
   }
-  function planSummary(p) {
-    var tot = { wood: 0, stone: 0, iron: 0 }, mer = 0;
-    p.transfers.forEach(function (t) { KEYS.forEach(function (k) { tot[k] += t.amt[k]; }); mer += t.merchants; });
-    return '<div class="rw-meta"><span><b>' + p.transfers.length + '</b> transports</span><span><b>' + fmt(tot.wood + tot.stone + tot.iron) +
-      '</b> resources</span><span><b>' + fmt(mer) + '</b> merchants</span></div>';
+  function doneMessage() {
+    var p = state.plan, pending = p ? p.transfers.filter(function (t) { return t.status === 'queued' || t.status === 'sending'; }).length : 0;
+    return pending ? 'A enviar os \u00faltimos transportes\u2026' : 'Tudo enviado! Carrega em atualizar quando os mercadores voltarem para ver se h\u00e1 mais.';
   }
   function emptyMessage(p) {
     if (state.loading) { return ''; }
     if (p.kind === 'empty') {
-      if (state.pointsStatus === 'loading') { return 'Reading village points\u2026'; }
-      if (state.pointsStatus === 'none') { return 'Could not read village points, so Empty mode cannot tell big villages from small ones. Tap refresh to retry.'; }
-      if (!p.info.sources) { return 'No village has more than ' + fmt(S.srcPoints) + ' points. Lower \u201cEmpty villages above\u201d.'; }
-      if (!p.info.targets) { return 'No village has fewer than ' + fmt(S.tgtPoints) + ' points. Raise \u201cFill villages below\u201d.'; }
-      return 'Nothing to send right now. The big villages may have no free merchants or nothing left, or the small ones are already full.';
+      if (state.pointsStatus === 'loading') { return 'A ler os pontos das aldeias\u2026'; }
+      if (state.pointsStatus === 'none') { return 'N\u00e3o foi poss\u00edvel ler os pontos das aldeias, por isso o modo Vazar n\u00e3o consegue distinguir aldeias grandes de pequenas. Carrega em atualizar para tentar de novo.'; }
+      if (!p.info.sources) { return 'Nenhuma aldeia tem mais de ' + fmt(S.srcPoints) + ' pontos. Baixa o valor de \u201cVazar aldeias acima de\u201d.'; }
+      if (!p.info.targets) { return 'Nenhuma aldeia tem menos de ' + fmt(S.tgtPoints) + ' pontos. Aumenta o valor de \u201cEncher aldeias abaixo de\u201d.'; }
+      return 'Nada para enviar neste momento. As aldeias grandes podem n\u00e3o ter mercadores livres nem recursos, ou as pequenas j\u00e1 est\u00e3o cheias.';
     }
-    if (p.info.villages < 2) { return 'You need at least two villages to balance.'; }
-    return 'Your villages are already balanced, or no village has free merchants right now.';
+    if (p.info.villages < 2) { return 'Precisas de pelo menos duas aldeias para equilibrar.'; }
+    return 'As tuas aldeias j\u00e1 est\u00e3o equilibradas ou nenhuma aldeia tem mercadores livres neste momento.';
+  }
+  function sendAllHTML(vis) {
+    var r = state.run;
+    if (r) {
+      var pct = r.total ? Math.round(r.done / r.total * 100) : 0;
+      return '<div class="rw-note rw-run"><i class="rw-spin"></i><span>' +
+        (r.stopped ? 'A parar\u2026' : 'A enviar ' + Math.min(r.total, r.done + 1) + ' de ' + r.total + '\u2026') + '</span>' +
+        (r.stopped ? '' : '<button class="rw-btn" data-act="stoprun">Parar</button>') +
+        '<div class="rw-prog"><i style="width:' + pct + '%"></i></div></div>';
+    }
+    if (!vis.length) { return ''; }
+    var ask = state.confirmAll === vis.length;
+    return '<button class="rw-all' + (ask ? ' ask' : '') + '" data-act="sendall">' +
+      (ask ? 'Toca outra vez para enviar ' + vis.length + ' ' + plural(vis.length, 'transporte', 'transportes') : 'Enviar tudo (' + vis.length + ')') + '</button>';
+  }
+  function renderSummary() {
+    var el = q('#rw-sum');
+    if (!el) { return; }
+    var p = state.plan;
+    if (!p || !p.transfers.length) { el.innerHTML = ''; return; }
+    var vis = visibleTransfers(p), tot = 0, mer = 0, sentN = 0;
+    p.transfers.forEach(function (t) { if (t.status === 'sent') { sentN++; } });
+    vis.forEach(function (t) { tot += t.total; mer += t.merchants; });
+    var h = '<div class="rw-meta rw-sumline"><span><b>' + vis.length + '</b> por enviar</span><span><b>' + fmt(tot) + '</b> recursos</span>' +
+      '<span><b>' + fmt(mer) + '</b> ' + plural(mer, 'mercador', 'mercadores') + '</span>' +
+      '<span><b>' + sentN + '</b> ' + plural(sentN, 'enviado', 'enviados') + '</span></div>';
+    if (S.sendAll) { h += sendAllHTML(vis); }
+    el.innerHTML = h;
   }
   function renderPlanArea() {
     var el = q('#rw-plan');
@@ -1041,41 +1213,47 @@
     if (!p) { el.innerHTML = ''; return; }
     var h = '';
     if (p.kind === 'empty') {
-      h += '<p class="rw-help">' + p.info.sources + ' villages above ' + fmt(S.srcPoints) + ' points, ' + p.info.targets + ' below ' + fmt(S.tgtPoints) +
-        (p.info.noPoints ? ', ' + p.info.noPoints + ' with unknown points' : '') + '.</p>';
+      h += '<p class="rw-help">' + p.info.sources + ' ' + plural(p.info.sources, 'aldeia', 'aldeias') + ' acima de ' + fmt(S.srcPoints) + ' pontos, ' +
+        p.info.targets + ' abaixo de ' + fmt(S.tgtPoints) +
+        (p.info.noPoints ? ', ' + p.info.noPoints + ' com pontos desconhecidos' : '') + '.</p>';
     }
     if (p.transfers.length) {
-      h += planSummary(p);
+      h += '<div id="rw-sum"></div>';
       var left = p.unmet.wood + p.unmet.stone + p.unmet.iron;
       if (p.kind === 'balance' && left >= S.minSend) {
-        h += '<p class="rw-help">Still short after this round (merchants or surplus ran out): ' +
-          KEYS.filter(function (k) { return p.unmet[k] > 0; }).map(function (k) { return short(p.unmet[k]) + ' ' + LABEL[k].toLowerCase(); }).join(', ') + '. Tap refresh once merchants are home.</p>';
+        h += '<p class="rw-help">Ainda em falta depois desta ronda (acabaram os mercadores ou o excedente): ' +
+          KEYS.filter(function (k) { return p.unmet[k] > 0; }).map(function (k) { return short(p.unmet[k]) + ' ' + LABEL[k].toLowerCase(); }).join(', ') + '. Carrega em atualizar quando os mercadores voltarem.</p>';
       }
-      h += '<div class="rw-list">' + p.transfers.map(cardHTML).join('') + '</div>';
+      var vis = visibleTransfers(p);
+      h += vis.length ? '<div class="rw-list" id="rw-list">' + vis.map(cardHTML).join('') + '</div>'
+                      : '<div class="rw-note"><span>' + esc(doneMessage()) + '</span></div>';
     } else {
       h += '<div class="rw-note"><span>' + esc(emptyMessage(p)) + '</span></div>';
     }
     el.innerHTML = h;
+    renderSummary();
   }
+  var ISSUE = { id: 'id', storage: 'armaz\u00e9m', merchants: 'mercadores' };
   function villagesHTML() {
     var vs = state.villages.slice().sort(function (a, b) { return (b.points || 0) - (a.points || 0) || (a.name < b.name ? -1 : 1); });
-    if (!vs.length) { return '<div class="rw-note"><span>No villages loaded yet.</span></div>'; }
-    return '<p class="rw-help">Switch a village off to keep it out of every plan.</p><div class="rw-list">' + vs.map(function (v) {
+    if (!vs.length) { return '<div class="rw-note"><span>Ainda n\u00e3o h\u00e1 aldeias carregadas.</span></div>'; }
+    return '<p class="rw-help">Desativa uma aldeia para a deixar fora de todos os planos.</p><div class="rw-list">' + vs.map(function (v) {
       var bad = issuesOf(v), off = isExcluded(v.id) || bad.length > 0;
       var bars = KEYS.map(function (k) {
         var pct = v.cap ? Math.min(100, v.res[k] / v.cap * 100) : 0;
-        return '<div class="rw-bar c-' + k + '"><i style="width:' + pct.toFixed(1) + '%"></i><em>' + fmt(v.res[k]) + '</em></div>';
+        return '<div class="rw-bar c-' + k + '"><i style="width:' + pct.toFixed(1) + '%"></i><em>' + iconHTML(k) + '<span>' + fmt(v.res[k]) + '</span></em></div>';
       }).join('');
-      var meta = '(' + v.x + '|' + v.y + ')' + (v.points != null ? ', ' + fmt(v.points) + ' pts' : '') + (bad.length ? ', missing: ' + bad.join(', ') : '');
+      var meta = '(' + v.x + '|' + v.y + ')' + (v.points != null ? ', ' + fmt(v.points) + ' pts' : '') +
+        (bad.length ? ', em falta: ' + bad.map(function (b) { return ISSUE[b] || b; }).join(', ') : '');
       return '<div class="rw-v' + (off ? ' off' : '') + '"><label class="rw-sw"><input type="checkbox" data-vid="' + v.id + '"' + (isExcluded(v.id) || bad.length ? '' : ' checked') + (bad.length ? ' disabled' : '') + '><span></span></label>' +
         '<div class="rw-vn"><b>' + esc(v.name) + '</b><small>' + meta + '</small></div>' +
-        '<div class="rw-vm">' + (v.merch == null ? '?' : v.merch) + (v.merchTotal != null ? '/' + v.merchTotal : '') + ' merchants<br>store ' + short(v.cap) + '</div>' +
+        '<div class="rw-vm">' + (v.merch == null ? '?' : v.merch) + (v.merchTotal != null ? '/' + v.merchTotal : '') + ' mercadores<br>armaz\u00e9m ' + short(v.cap) + '</div>' +
         '<div class="bars">' + bars + '</div></div>';
     }).join('') + '</div>';
   }
   var HELP = {
-    balance: 'Evens out your resources so every village holds a fair share. Each Send moves what that village\u2019s free merchants can carry.',
-    empty: 'Moves resources out of your big villages into your small ones, as far as free merchants and free warehouse space allow.'
+    balance: 'Equilibra os teus recursos para que cada aldeia fique com uma parte justa. Cada Enviar move o que os mercadores livres dessa aldeia conseguem transportar. Os transportes enviados saem da lista.',
+    empty: 'Passa recursos das tuas aldeias grandes para as pequenas, dentro do que os mercadores livres e o espa\u00e7o livre nos armaz\u00e9ns permitirem. Os transportes enviados saem da lista.'
   };
   function renderPane() {
     var el = q('#rw-pane');
@@ -1092,6 +1270,7 @@
     lines.push('Browser: ' + navigator.userAgent);
     lines.push('Read via: ' + (state.via || '-') + ', layout: ' + (state.layout || '-') + ', villages: ' + state.villages.length +
       ', usable: ' + activeVillages().length + ', points: ' + (state.pointsStatus || '-'));
+    lines.push('Sent: ' + state.sent + ', queued: ' + state.queue.length + ', icons: ' + ICON.mode);
     if (state.incomingNote) { lines.push('Incoming: ' + state.incomingNote); }
     if (v) { lines.push('First village: ' + JSON.stringify({ id: v.id, name: v.name, x: v.x, y: v.y, points: v.points, cap: v.cap, merch: v.merch, merchTotal: v.merchTotal, res: v.res, inc: v.inc })); }
     lines.push('--- log');
@@ -1103,6 +1282,7 @@
   }
   function replan() {
     if (state.loading || !state.villages.length) { return; }
+    state.confirmAll = 0;
     var vs = activeVillages();
     state.plan = S.tab === 'empty' ? planEmpty(vs, opts()) : (S.tab === 'balance' ? planBalance(vs, opts()) : null);
     renderTiles(); renderHeadSub(); renderPlanArea(); renderDebug();
@@ -1110,6 +1290,11 @@
 
   function closeUI() {
     state.closed = true;
+    clearTimeout(state.pumpWait); clearTimeout(state.confirmTimer);
+    if (state.queue.length) {
+      var pending = state.queue.length; state.queue = [];
+      try { if (typeof UI !== 'undefined' && UI.InfoMessage) { UI.InfoMessage('Equilibrador: envio cancelado, ficaram ' + pending + ' ' + plural(pending, 'transporte', 'transportes') + ' por enviar.'); } } catch (e) { /* ignore */ }
+    }
     if (root.parentNode) { root.parentNode.removeChild(root); }
     if (styleEl.parentNode) { styleEl.parentNode.removeChild(styleEl); }
     document.documentElement.style.overflow = prevOverflow;
@@ -1121,10 +1306,13 @@
 
   root.addEventListener('click', function (e) {
     var t = e.target.closest ? e.target.closest('[data-act]') : null;
-    if (!t || !root.contains(t)) { if (e.target === root) { closeUI(); } return; }
+    if (!t || !root.contains(t)) { if (e.target === root && !isBusy()) { closeUI(); } return; }
     var act = t.getAttribute('data-act');
     if (act === 'close') { closeUI(); }
-    else if (act === 'refresh') { state.pointsStatus = state.pointsStatus === 'ok' ? '' : state.pointsStatus; state.own = null; loadAll(); }
+    else if (act === 'refresh') {
+      if (isBusy()) { toast('Aguarda que os envios terminem.', true); return; }
+      state.pointsStatus = state.pointsStatus === 'ok' ? '' : state.pointsStatus; state.own = null; loadAll();
+    }
     else if (act === 'tab') {
       S.tab = t.getAttribute('data-tab'); saveSettings(); renderTabs(); renderPane();
       if (S.tab !== 'villages') { replan(); }
@@ -1137,17 +1325,39 @@
       root.className = S.anim ? '' : 'still'; renderPane(); replan();
     }
     else if (act === 'send') {
-      var id = t.getAttribute('data-tid'), tr = null;
-      if (state.plan) { state.plan.transfers.forEach(function (x) { if (x.id === id) { tr = x; } }); }
-      if (tr) { sendTransfer(tr); }
+      var now = Date.now();
+      if (now - state.lastTap < TAP_GAP) { return; }
+      var tr = findTransfer(t.getAttribute('data-tid'));
+      if (tr && queueSend(tr, false)) {
+        state.lastTap = now;
+        removeCard(tr); renderTiles(); renderHeadSub();
+        pump();
+      }
     }
+    else if (act === 'sendall') {
+      if (!S.sendAll || state.run) { return; }
+      var vis = visibleTransfers(state.plan);
+      if (!vis.length) { return; }
+      var nowAll = Date.now();
+      if (state.confirmAll === vis.length) {
+        if (nowAll - state.confirmAt < 500) { return; } /* a double tap must not count as the confirmation */
+        clearTimeout(state.confirmTimer); state.confirmAll = 0;
+        startRun();
+      } else {
+        clearTimeout(state.confirmTimer);
+        state.confirmAll = vis.length; state.confirmAt = nowAll;
+        state.confirmTimer = setTimeout(function () { state.confirmAll = 0; renderSummary(); }, 5000);
+        renderSummary();
+      }
+    }
+    else if (act === 'stoprun') { stopRun(false); renderPlanArea(); }
     else if (act === 'copydbg') {
       var ta = q('#rw-dbg-text'), det = q('#rw-dbg');
       renderDebug();
       if (det) { det.open = true; }
       try {
-        if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(ta.value).then(function () { toast('Debug info copied', false); }, function () { ta.select(); }); }
-        else { ta.select(); document.execCommand('copy'); toast('Debug info copied', false); }
+        if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(ta.value).then(function () { toast('Info de depura\u00e7\u00e3o copiada', false); }, function () { ta.select(); }); }
+        else { ta.select(); document.execCommand('copy'); toast('Info de depura\u00e7\u00e3o copiada', false); }
       } catch (err) { try { ta.select(); } catch (e2) { /* ignore */ } }
     }
   });
@@ -1173,6 +1383,7 @@
       S[b] = !!el.checked; saveSettings();
       if (b === 'anim') { root.className = S.anim ? '' : 'still'; }
       if (b === 'countIncoming') { renderPane(); }
+      if (b === 'sendAll') { state.confirmAll = 0; renderSummary(); }
     } else if (vid) {
       var id = +vid, at = S.excluded.indexOf(id);
       if (el.checked && at >= 0) { S.excluded.splice(at, 1); }
