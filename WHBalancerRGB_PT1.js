@@ -12,6 +12,8 @@
  *  - Cunhar:     escreves as coordenadas da aldeia de destino e a lista mostra o
  *    que cada aldeia consegue enviar-lhe (34% madeira, 36% argila, 30% ferro),
  *    até ao máximo que os mercadores livres ou os recursos permitirem.
+ *  - O que vem a caminho (transportes, trocas aceites no mercado) conta como se já
+ *    estivesse na aldeia, até ao limite do armazém. Só se envia o que está em casa.
  *  - 1 toque = 1 transporte. O transporte enviado sai da lista, por isso podes
  *    tocar sempre no mesmo sítio para enviar o seguinte.
  *  - Lê a visão geral da Produção (computador e telemóvel/app). Se essa página
@@ -35,7 +37,7 @@
   var LABEL = { wood: 'Madeira', stone: 'Argila', iron: 'Ferro' };
   /* Cunhar: how a transport is split (rounded cost of a coin): 34% wood, 36% clay, 30% iron */
   var MINT_PCT = { wood: 34, stone: 36, iron: 30 };
-  var LIMIT_LABEL = { merchants: 'mercadores', wood: 'madeira', stone: 'argila', iron: 'ferro' };
+  var LIMIT_LABEL = { merchants: 'mercadores', wood: 'madeira', stone: 'argila', iron: 'ferro', room: 'espa\u00e7o do destino' };
 
   /* close an older copy that is still open */
   var oldRoot = document.getElementById(ROOT_ID);
@@ -93,11 +95,13 @@
     anim: true,
     mintKeep: 0,          /* Cunhar: leave this % of each warehouse behind */
     mintCoord: '',        /* Cunhar: last target village, e.g. 500|500 */
+    mintFit: true,        /* Cunhar: never send more than the free room in the target's warehouse */
+    reserve: 0,           /* merchants to keep at home in every village */
     excluded: []
   };
   var LIMITS = {
     fillMax: [1, 100], minSend: [0, 100000], capacity: [100, 100000],
-    srcPoints: [0, 99999], tgtPoints: [0, 99999], keep: [0, 10000000], mintKeep: [0, 100]
+    srcPoints: [0, 99999], tgtPoints: [0, 99999], keep: [0, 10000000], mintKeep: [0, 100], reserve: [0, 100000]
   };
   function clampSetting(key, v) {
     var lim = LIMITS[key];
@@ -129,7 +133,7 @@
   function opts() {
     return {
       capacity: S.capacity, fillMax: S.fillMax, minSend: S.minSend, matchBy: S.matchBy,
-      balanceBy: S.balanceBy, srcPoints: S.srcPoints, tgtPoints: S.tgtPoints, keep: S.keep, mintKeep: S.mintKeep
+      balanceBy: S.balanceBy, srcPoints: S.srcPoints, tgtPoints: S.tgtPoints, keep: S.keep, mintKeep: S.mintKeep, reserve: S.reserve, mintFit: S.mintFit
     };
   }
 
@@ -423,7 +427,12 @@
   /* ====================================================================== */
   /* planning (pure functions, no page access)                              */
   /* ====================================================================== */
-  function levelOf(v, k) { return v.res[k] + v.inc[k]; }
+  /* what is on its way counts as already in the village (an accepted market exchange, a transport
+     from another village...), but never above the warehouse: the rest would be lost on arrival */
+  function levelOf(v, k) {
+    var n = v.res[k] + v.inc[k];
+    return v.cap > 0 ? Math.min(v.cap, n) : n;
+  }
   function dist(a, b) { var dx = a.x - b.x, dy = a.y - b.y; return Math.sqrt(dx * dx + dy * dy); }
 
   /* give everybody the same amount, but never more than their cap */
@@ -511,7 +520,7 @@
         else if (d < 0) { surplus[i][r] = Math.min(vs[i].res[k], -d); }
       }
     });
-    var left = vs.map(function (v) { return Math.max(0, v.merch | 0); });
+    var left = vs.map(function (v) { return Math.max(0, (v.merch | 0) - o.reserve); });
     var pairs = {};
     function room(i, p) { return (left[i] + (p ? p.m : 0)) * C - (p ? p.total : 0); }
     var needs = [], j, r;
@@ -564,7 +573,7 @@
     src.sort(function (a, b) { return sum(stockOf(vs[b])) - sum(stockOf(vs[a])); });
     var pairs = {};
     src.forEach(function (i) {
-      var v = vs[i], stock = stockOf(v), left = Math.max(0, v.merch | 0), banned = {}, guard = 0;
+      var v = vs[i], stock = stockOf(v), left = Math.max(0, (v.merch | 0) - o.reserve), banned = {}, guard = 0;
       while (left > 0 && sum(stock) > 0 && guard++ < 1000) {
         var best = -1, bestScore = 0;
         tgt.forEach(function (j) {
@@ -617,30 +626,63 @@
   }
 
   /* ---- Cunhar: the most each village can send to the chosen target, split 34/36/30 ---- */
+  /* If the target is one of your villages, what it can still hold (what is already on its way counts)
+     limits the total, so nothing is sent that would overflow its warehouse. */
+  function mintRoom(target, o) {
+    if (!o.mintFit || !target || !(target.cap > 0) || !target.res) { return null; }
+    var room = {};
+    KEYS.forEach(function (k) { room[k] = Math.max(0, Math.floor(target.cap * o.fillMax / 100) - levelOf(target, k)); });
+    return room;
+  }
   function planMint(vs, o, target) {
     var C = o.capacity;
-    var plan = { kind: 'mint', transfers: [], unmet: { wood: 0, stone: 0, iron: 0 }, info: { target: target || null, sources: 0, noMerch: 0, noRes: 0 } };
+    var plan = { kind: 'mint', transfers: [], unmet: { wood: 0, stone: 0, iron: 0 }, info: { target: target || null, sources: 0, noMerch: 0, noRes: 0, noRoom: 0, room: null } };
     if (!target) { return plan; }
+    var room = mintRoom(target, o), cands = [];
+    if (room) { plan.info.room = { wood: room.wood, stone: room.stone, iron: room.iron }; }
     vs.forEach(function (v) {
       if (v.id === target.id) { return; }
       plan.info.sources++;
-      var carry = Math.max(0, v.merch | 0) * C;
+      var carry = Math.max(0, (v.merch | 0) - o.reserve) * C;
       if (carry <= 0) { plan.info.noMerch++; return; }
       var keep = Math.floor(v.cap * o.mintKeep / 100);
       /* total = the smaller of what the merchants carry and what the scarcest resource allows at 34/36/30 */
-      var T = carry, limit = 'merchants', amt = {}, total = 0;
+      var T = carry, limit = 'merchants';
       KEYS.forEach(function (k) {
         var most = Math.floor(Math.max(0, v.res[k] - keep) * 100 / MINT_PCT[k]);
         if (most < T) { T = most; limit = k; }
       });
+      if (T <= 0 || T < o.minSend) { plan.info.noRes++; return; }
+      cands.push({ v: v, T: T, limit: limit, keep: keep });
+    });
+    cands.sort(function (a, b) {
+      if (o.matchBy === 'distance') {
+        var da = dist(a.v, target), db = dist(b.v, target);
+        if (da !== db) { return da - db; }
+      }
+      return b.T - a.T;
+    });
+    cands.forEach(function (c) {
+      var T = c.T, limit = c.limit, amt = {}, total = 0;
+      if (room) {
+        KEYS.forEach(function (k) {
+          var most = Math.floor(room[k] * 100 / MINT_PCT[k]);
+          if (most < T) { T = most; limit = 'room'; }
+        });
+      }
       KEYS.forEach(function (k) {
-        amt[k] = Math.min(Math.floor(T * MINT_PCT[k] / 100), Math.max(0, v.res[k] - keep));
+        amt[k] = Math.min(Math.floor(T * MINT_PCT[k] / 100), Math.max(0, c.v.res[k] - c.keep));
+        if (room) { amt[k] = Math.min(amt[k], room[k]); }
         total += amt[k];
       });
-      if (total <= 0 || total < o.minSend) { plan.info.noRes++; return; }
+      if (total <= 0 || total < o.minSend) {
+        if (limit === 'room') { plan.info.noRoom++; } else { plan.info.noRes++; }
+        return;
+      }
+      if (room) { KEYS.forEach(function (k) { room[k] -= amt[k]; }); }
       plan.transfers.push({
-        id: 't' + (++TID), from: v, to: target, amt: amt,
-        total: total, merchants: Math.ceil(total / C), dist: dist(v, target), status: 'ready', msg: '', mint: true, limit: limit
+        id: 't' + (++TID), from: c.v, to: target, amt: amt,
+        total: total, merchants: Math.ceil(total / C), dist: dist(c.v, target), status: 'ready', msg: '', mint: true, limit: limit
       });
     });
     plan.transfers.sort(function (a, b) {
@@ -1175,7 +1217,7 @@
     var n = vs.length, capSum = sum(vs.map(function (v) { return v.cap; }));
     var h = '<div class="rw-tiles">';
     KEYS.forEach(function (k) {
-      var tot = sum(vs.map(function (v) { return v.res[k]; }));
+      var tot = sum(vs.map(function (v) { return levelOf(v, k); }));
       var inc = sum(vs.map(function (v) { return v.inc[k]; }));
       var pct = capSum ? Math.min(100, tot / capSum * 100) : 0;
       h += '<div class="rw-tile c-' + k + '"><div class="l">' + iconHTML(k) + LABEL[k] + '</div>' +
@@ -1184,8 +1226,10 @@
     });
     h += '</div>';
     var m = sum(vs.map(function (v) { return v.merch; }));
+    var incAll = sum(KEYS.map(function (k) { return sum(vs.map(function (v) { return v.inc[k]; })); }));
     h += '<div class="rw-meta rw-sumline"><span><b>' + n + '</b> ' + plural(n, 'aldeia', 'aldeias') + '</span><span><b>' + fmt(m) + '</b> ' + plural(m, 'mercador livre', 'mercadores livres') + '</span>' +
-      '<span>podem transportar <b>' + fmt(m * S.capacity) + '</b></span></div>';
+      '<span>podem transportar <b>' + fmt(m * S.capacity) + '</b></span>' +
+      (incAll ? '<span>totais incluem <b>' + fmt(incAll) + '</b> a caminho</span>' : '') + '</div>';
     el.innerHTML = h;
   }
   function numField(key, label) {
@@ -1209,13 +1253,14 @@
         numField('minSend', 'Transporte m\u00ednimo');
     } else if (S.tab === 'mint') {
       h += segField('matchBy', ['amount', 'Maiores primeiro'], ['distance', 'Mais pr\u00f3ximas primeiro']) +
-        numField('mintKeep', 'Manter em cada aldeia (% do armaz\u00e9m)') + numField('minSend', 'Transporte m\u00ednimo');
+        numField('mintKeep', 'Manter em cada aldeia (% do armaz\u00e9m)') + numField('minSend', 'Transporte m\u00ednimo') +
+        numField('fillMax', 'Encher destino at\u00e9 (%)') + boolField('mintFit', 'N\u00e3o passar o armaz\u00e9m do destino');
     } else {
       h += segField('balanceBy', ['equal', 'Quantidade igual'], ['percent', '% igual do armaz\u00e9m']) +
         numField('fillMax', 'Encher armaz\u00e9ns at\u00e9 (%)') + numField('minSend', 'Transporte m\u00ednimo') +
         segField('matchBy', ['amount', 'Maiores primeiro'], ['distance', 'Mais pr\u00f3ximas primeiro']);
     }
-    h += numField('capacity', 'Recursos por mercador') + boolField('countIncoming', 'Contar transportes j\u00e1 a caminho') +
+    h += numField('capacity', 'Recursos por mercador') + numField('reserve', 'Mercadores a reservar') + boolField('countIncoming', 'Contar transportes j\u00e1 a caminho') +
       boolField('anim', 'Anima\u00e7\u00e3o RGB') +
       '<div class="rw-tg"><span>Repor valores predefinidos</span><button class="rw-btn" data-act="reset">Repor</button></div>';
     return h + '</div></details>';
@@ -1250,6 +1295,7 @@
     if (p.kind === 'mint') {
       if (!p.info.target) { return state.mint.status === 'loading' ? 'A procurar a aldeia de destino\u2026' : 'Escolhe primeiro a aldeia de destino: escreve as coordenadas e carrega em Definir.'; }
       if (!p.info.sources) { return 'N\u00e3o h\u00e1 outras aldeias para enviar recursos.'; }
+      if (p.info.room && p.info.noRoom) { return 'O armaz\u00e9m do destino j\u00e1 est\u00e1 cheio (contando o que vai a caminho). Baixa o limite ou desliga \u201cN\u00e3o passar o armaz\u00e9m do destino\u201d para enviar na mesma.'; }
       return 'Nada para enviar neste momento. Nenhuma aldeia tem mercadores livres e recursos suficientes para um transporte de pelo menos ' + fmt(S.minSend) + '.';
     }
     if (p.kind === 'empty') {
@@ -1288,7 +1334,8 @@
     }
     if (p.kind === 'mint' && p.info.target) {
       h += '<p class="rw-help">' + p.transfers.length + ' de ' + p.info.sources + ' ' + plural(p.info.sources, 'aldeia', 'aldeias') + ' com envio dispon\u00edvel' +
-        (p.info.noMerch ? ', ' + p.info.noMerch + ' sem mercadores livres' : '') + (p.info.noRes ? ', ' + p.info.noRes + ' com poucos recursos' : '') + '.</p>';
+        (p.info.noMerch ? ', ' + p.info.noMerch + ' sem mercadores livres' : '') + (p.info.noRes ? ', ' + p.info.noRes + ' com poucos recursos' : '') +
+        (p.info.noRoom ? ', ' + p.info.noRoom + ' sem espa\u00e7o no destino' : '') + '.</p>';
     }
     if (p.transfers.length) {
       h += '<div id="rw-sum"></div>';
@@ -1328,7 +1375,7 @@
     balance: 'Equilibra os teus recursos para que cada aldeia fique com uma parte justa. Cada Enviar move o que os mercadores livres dessa aldeia conseguem transportar. Os transportes enviados saem da lista.',
     empty: 'Passa recursos das tuas aldeias grandes para as pequenas, dentro do que os mercadores livres e o espa\u00e7o livre nos armaz\u00e9ns permitirem. Os transportes enviados saem da lista.',
     mint: 'Escolhe a aldeia que vai cunhar. Cada Enviar leva o m\u00e1ximo que os mercadores livres dessa aldeia conseguem transportar, na propor\u00e7\u00e3o de uma moeda: ' +
-      MINT_PCT.wood + '% madeira, ' + MINT_PCT.stone + '% argila e ' + MINT_PCT.iron + '% ferro. Os transportes enviados saem da lista.'
+      MINT_PCT.wood + '% madeira, ' + MINT_PCT.stone + '% argila e ' + MINT_PCT.iron + '% ferro. Se o destino for uma aldeia tua, n\u00e3o se envia mais do que cabe no armaz\u00e9m dela, contando o que j\u00e1 vai a caminho. Os transportes enviados saem da lista.'
   };
   function renderPane() {
     var el = q('#rw-pane');
@@ -1362,6 +1409,7 @@
     var vs = activeVillages();
     state.plan = S.tab === 'empty' ? planEmpty(vs, opts()) : (S.tab === 'balance' ? planBalance(vs, opts()) : (S.tab === 'mint' ? planMint(vs, opts(), state.mint.target) : null));
     renderTiles(); renderHeadSub(); renderPlanArea(); renderDebug();
+    if (S.tab === 'mint') { renderMintInfo(); }
   }
 
   /* ====================================================================== */
@@ -1465,6 +1513,11 @@
       var who = m.own ? 'a tua aldeia' : (m.owner === '' ? 'aldeia b\u00e1rbara' : (m.owner || ''));
       var meta = '(' + tg.x + '|' + tg.y + ')' + (who ? ', ' + esc(who) : '') + (tg.points != null ? ', ' + short(tg.points) + ' pts' : '');
       h = '<div class="rw-target"><div class="rw-vn"><b>' + esc(tg.name) + '</b><small>' + meta + '</small></div></div>';
+      var room = mintRoom(tg, opts());
+      if (room) {
+        h += '<div class="rw-meta rw-sumline"><span>Espa\u00e7o livre no destino</span>' +
+          KEYS.map(function (k) { return chip(k, room[k]); }).join('') + '</div>';
+      }
       if (m.sent.wood + m.sent.stone + m.sent.iron > 0) {
         h += '<div class="rw-meta rw-sumline"><span>Enviado at\u00e9 agora</span>' +
           KEYS.map(function (k) { return chip(k, m.sent[k]); }).join('') + '</div>';
@@ -1571,6 +1624,7 @@
       S[b] = !!el.checked; saveSettings();
       if (b === 'anim') { root.className = S.anim ? '' : 'still'; }
       if (b === 'countIncoming') { renderPane(); }
+      if (b === 'mintFit') { replan(); }
     } else if (vid) {
       var id = +vid, at = S.excluded.indexOf(id);
       if (el.checked && at >= 0) { S.excluded.splice(at, 1); }
